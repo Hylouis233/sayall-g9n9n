@@ -10,6 +10,7 @@ final class G9N9NVoiceSession {
     var onLog: ((String) -> Void)?
     private(set) var capabilities: ATVVCapabilities?
     private(set) var active = false
+    private(set) var awaitingAudio = false
     private(set) var generation = 0
     private(set) var stopDeadline: TimeInterval?
     private var sessionID: UInt8 = 0
@@ -43,13 +44,14 @@ final class G9N9NVoiceSession {
         guard let opcode = data.first else { return }
         if [UInt8(0), 4, 8].contains(opcode), lastObservedControl != opcode {
             lastObservedControl = opcode
-            onLog?("G9N9N CONTROL opcode=\(opcode) generation=\(generation) active=\(active) tail_pending=\(stopDeadline != nil) capabilities_ready=\(capabilities != nil)")
+            onLog?("G9N9N CONTROL opcode=\(opcode) generation=\(generation) active=\(active) awaiting_audio=\(awaitingAudio) tail_pending=\(stopDeadline != nil) capabilities_ready=\(capabilities != nil)")
         }
         guard let caps = capabilities else { return }
         let bytes = Array(data)
         switch opcode {
         case 0x08:
             if stopDeadline != nil { finish(reason: .holdRelease, now: now) }
+            if awaitingAudio { discardPending(reason: "superseded_by_search", now: now) }
             guard !active else { return }
             cancelled = false
             begin(now: now)
@@ -66,38 +68,56 @@ final class G9N9NVoiceSession {
             }
             // An explicit new START separates sessions, even inside the tail window.
             if stopDeadline != nil { finish(reason: .holdRelease, now: now) }
-            if !active { begin(now: now) }
+            if awaitingAudio {
+                discardPending(reason: "empty_stream_superseded", now: now)
+            }
+            // Direct STREAM_START (without 0x08 SEARCH) waits for the first audio
+            // packet before firing onStart so empty firmware cycles on wake-up or
+            // key release never flash the host voice key or cancel tail drains.
+            if !active { armDirectStart(now: now) }
         case 0x00:
-            if cancelled, !active {
+            if cancelled, !active, !awaitingAudio {
                 // Notifications are ordered: STOP closes the cancelled stream.
                 // A subsequent START is a new physical press, even without 0x08.
                 cancelled = false
                 onLog?("G9N9N VOICE phase=recovered generation=\(generation) reason=cancelled_stream_stopped")
                 return
             }
+            if awaitingAudio {
+                discardPending(reason: "empty_stream", now: now)
+                return
+            }
             guard active, stopDeadline == nil else { return }
             // Keep accepting ordered tail notifications before the host drains audio.
             stopDeadline = now + 0.12
         case 0x0A:
-            guard active, bytes.count >= 7, bytes[6] <= 88 else { return }
-            flushPartial(now: now)
+            guard active || awaitingAudio, bytes.count >= 7, bytes[6] <= 88 else { return }
+            if active { flushPartial(now: now) }
             pendingSync = (Int(Int16(bitPattern: UInt16(bytes[4]) << 8 | UInt16(bytes[5]))), Int(bytes[6]))
         default: break
         }
     }
 
     func audio(_ data: Data, now: TimeInterval) {
-        guard capabilities != nil, active, !cancelled, !data.isEmpty else { return }
-        if !firstNotification {
-            firstNotification = true
-            onLog?("G9N9N AUDIO phase=first_notification generation=\(generation) notification_bytes=\(data.count) trigger_down_to_first_notification_ms=\(Int(max(0, now - startedAt) * 1000)) content_logged=false")
-        }
+        guard capabilities != nil, active || awaitingAudio, !cancelled, !data.isEmpty else { return }
         // Do not infer a new session from late audio after STOP or host cancellation.
         if let deadline = stopDeadline, now >= deadline {
             drain(now: now)
             return
         }
         guard data.count <= 4096, let caps = capabilities else { return }
+        if awaitingAudio {
+            awaitingAudio = false
+            active = true
+            onLog?("G9N9N VOICE phase=started generation=\(generation) deferred_until_audio=true")
+            onStart?()
+            // Host may reject or cancel synchronously inside onStart.
+            guard active, !cancelled else { return }
+        }
+        if !firstNotification {
+            firstNotification = true
+            onLog?("G9N9N AUDIO phase=first_notification generation=\(generation) notification_bytes=\(data.count) trigger_down_to_first_notification_ms=\(Int(max(0, now - startedAt) * 1000)) content_logged=false")
+        }
         for frame in accumulator.append(data, frameSize: caps.frameSize) { decode(frame, now: now) }
     }
 
@@ -117,12 +137,16 @@ final class G9N9NVoiceSession {
     func cancel(reason: String, now: TimeInterval) {
         // Host usage cleanup also runs after a normal transport stop. It must
         // not poison the next direct STREAM_START as a cancelled late packet.
-        guard active else { return }
+        guard active || awaitingAudio else { return }
         cancelled = true
-        if active, let caps = capabilities {
+        if let caps = capabilities {
             onWrite?(ATVVProtocol.microphoneClose(version: caps.version, sessionID: sessionID))
         }
-        finish(reason: .cancelled(reason), now: now)
+        if awaitingAudio {
+            discardPending(reason: "cancelled.\(reason)", now: now)
+        } else {
+            finish(reason: .cancelled(reason), now: now)
+        }
     }
 
     func reset(now: TimeInterval) {
@@ -133,8 +157,7 @@ final class G9N9NVoiceSession {
         lastObservedControl = nil
     }
 
-    private func begin(now: TimeInterval) {
-        active = true
+    private func prepareNewGeneration(now: TimeInterval) {
         generation += 1
         frames = 0
         samples = 0
@@ -145,8 +168,30 @@ final class G9N9NVoiceSession {
         accumulator.reset()
         pendingSync = nil
         decoder.reset()
+    }
+
+    private func begin(now: TimeInterval) {
+        awaitingAudio = false
+        active = true
+        prepareNewGeneration(now: now)
         onLog?("G9N9N VOICE phase=started generation=\(generation)")
         onStart?()
+    }
+
+    private func armDirectStart(now: TimeInterval) {
+        active = false
+        awaitingAudio = true
+        prepareNewGeneration(now: now)
+        onLog?("G9N9N VOICE phase=awaiting_audio generation=\(generation)")
+    }
+
+    private func discardPending(reason: String, now: TimeInterval) {
+        guard awaitingAudio else { return }
+        awaitingAudio = false
+        pendingSync = nil
+        stopDeadline = nil
+        accumulator.reset()
+        onLog?("G9N9N VOICE phase=ignored generation=\(generation) reason=\(reason) elapsed_ms=\(Int(max(0, now - startedAt) * 1000))")
     }
 
     private func decode(_ frame: Data, now: TimeInterval) {

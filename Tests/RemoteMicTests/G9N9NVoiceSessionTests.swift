@@ -282,4 +282,165 @@ struct G9N9NVoiceSessionTests {
         #expect(!model.shouldKeepVirtualAudioActive)
     }
 
+    @Test func wakeEmptyDirectStartCyclesNeverTriggerHostVoiceUntilFirstAudio() {
+        let s = session()
+        var starts = 0
+        var stops = 0
+        var pcmCount = 0
+        var logs: [String] = []
+        s.onStart = { starts += 1 }
+        s.onStop = { reason in
+            #expect(reason.isNormal)
+            stops += 1
+        }
+        s.onSamples = { pcm, _ in pcmCount += pcm.count }
+        s.onLog = { logs.append($0) }
+
+        // Initial stale STOP after reconnect/CAPS ready, followed by 4 empty
+        // 1.32s firmware cycles (observed on G9N9N wake-up).
+        s.control(Data([0x00, 0x02]), now: 0.5)
+        var t = 1.0
+        for sessionID in UInt8(2)...UInt8(5) {
+            s.control(Data([0x04, 0x03, 0x02, sessionID]), now: t)
+            #expect(!s.active && s.awaitingAudio)
+            s.control(Data([0x00, 0x02]), now: t + 1.32)
+            #expect(!s.active && !s.awaitingAudio)
+            t += 1.325
+        }
+        #expect(starts == 0)
+        #expect(stops == 0)
+        #expect(pcmCount == 0)
+        #expect(logs.filter { $0.contains("phase=ignored") && $0.contains("reason=empty_stream") }.count == 4)
+
+        // Next press produces real audio 375ms after direct STREAM_START.
+        s.control(Data([0x04, 0x03, 0x02, 0x06]), now: 8.0)
+        #expect(starts == 0 && s.awaitingAudio && !s.active)
+        s.audio(Data(repeating: 0, count: 128), now: 8.375)
+        #expect(starts == 1 && s.active && !s.awaitingAudio)
+        #expect(logs.contains { $0.contains("phase=first_notification") && $0.contains("trigger_down_to_first_notification_ms=375") })
+        s.audio(Data(repeating: 0, count: 128), now: 8.4)
+        #expect(pcmCount == 494)
+        s.control(Data([0x00, 0x02]), now: 9.5)
+        s.drain(now: 9.7)
+        #expect(starts == 1 && stops == 1 && pcmCount == 512 && !s.active)
+    }
+
+    @Test func postReleaseEmptyBounceDoesNotTriggerSpuriousRapidRepressStart() {
+        let s = session()
+        var events: [String] = []
+        var pcmCount = 0
+        s.onStart = { events.append("start") }
+        s.onStop = { reason in
+            #expect(reason.isNormal)
+            events.append("stop")
+        }
+        s.onSamples = { pcm, _ in
+            pcmCount += pcm.count
+            events.append("pcm")
+        }
+
+        s.control(Data([0x04, 0x03, 0x02, 1]), now: 0)
+        s.audio(Data(repeating: 0, count: 247), now: 0.33)
+        s.control(Data([0x00, 0x02]), now: 2.0)
+        // Firmware emits an empty STREAM_START 2ms after STOP inside the tail window.
+        s.control(Data([0x04, 0x03, 0x02, 2]), now: 2.002)
+        #expect(events == ["start", "pcm", "stop"])
+        #expect(!s.active && s.awaitingAudio)
+        s.control(Data([0x00, 0x02]), now: 3.322)
+        #expect(events == ["start", "pcm", "stop"])
+        #expect(!s.active && !s.awaitingAudio)
+
+        // Subsequent real press still starts cleanly.
+        s.control(Data([0x04, 0x03, 0x02, 3]), now: 4.0)
+        s.audio(Data(repeating: 0, count: 247), now: 4.34)
+        #expect(events == ["start", "pcm", "stop", "start", "pcm"])
+        #expect(pcmCount == 988)
+    }
+
+    @Test func syncBeforeFirstAudioOnDirectStartIsPreservedAndApplied() {
+        let s = session()
+        var starts = 0
+        var first: Int16?
+        s.onStart = { starts += 1 }
+        s.onSamples = { pcm, _ in first = pcm.first }
+
+        s.control(Data([0x04, 0x03, 0x02, 4]), now: 0)
+        s.control(Data([0x0A, 0, 0, 0, 0x03, 0xE8, 0]), now: 0.05)
+        #expect(starts == 0)
+        s.audio(Data(repeating: 0, count: 247), now: 0.34)
+        #expect(starts == 1)
+        #expect(first == 1000)
+    }
+
+    @Test func timeoutCancellationWhileAwaitingAudioClosesRemoteWithoutHostStopAndRecoversOnStop() {
+        let s = session()
+        var starts = 0
+        var stops = 0
+        var writes: [Data] = []
+        s.onStart = { starts += 1 }
+        s.onStop = { _ in stops += 1 }
+        s.onWrite = { writes.append($0) }
+
+        s.control(Data([0x04, 0x03, 0x02, 9]), now: 0)
+        // Extend must not fire before actual audio streaming begins.
+        s.extend()
+        #expect(writes.isEmpty)
+
+        s.cancel(reason: "audio_timeout", now: 5)
+        #expect(writes == [Data([0x0D, 9])])
+        #expect(starts == 0 && stops == 0 && !s.active && !s.awaitingAudio)
+
+        // Late START/audio before STOP stays rejected.
+        s.control(Data([0x04, 0x03, 0x02, 9]), now: 5.05)
+        s.audio(Data(repeating: 0, count: 247), now: 5.1)
+        #expect(starts == 0 && stops == 0)
+
+        // Ordered STOP clears cancelled state; next direct START + audio works and can extend.
+        s.control(Data([0x00, 0x02]), now: 5.2)
+        s.control(Data([0x04, 0x03, 0x02, 10]), now: 6.0)
+        s.audio(Data(repeating: 0, count: 247), now: 6.34)
+        s.extend()
+        #expect(starts == 1 && stops == 0 && s.active)
+        #expect(writes.last == Data([0x0E, 10]))
+    }
+
+    @Test func synchronousHostCancelInsideDeferredOnStartSuppressesSamples() {
+        let s = session()
+        var starts = 0
+        var stops = 0
+        var pcmCount = 0
+        s.onStart = {
+            starts += 1
+            s.cancel(reason: "host_stop", now: 0.34)
+        }
+        s.onStop = { reason in
+            #expect(!reason.isNormal)
+            stops += 1
+        }
+        s.onSamples = { pcm, _ in pcmCount += pcm.count }
+
+        s.control(Data([0x04, 0x03, 0x02, 11]), now: 0)
+        s.audio(Data(repeating: 0, count: 247), now: 0.34)
+        #expect(starts == 1 && stops == 1 && pcmCount == 0 && !s.active)
+    }
+
+    @Test func supersededDirectStartWithoutStopReplacesPendingSessionCleanly() {
+        let s = session()
+        var starts = 0
+        var writes: [Data] = []
+        var logs: [String] = []
+        s.onStart = { starts += 1 }
+        s.onWrite = { writes.append($0) }
+        s.onLog = { logs.append($0) }
+
+        s.control(Data([0x04, 0x03, 0x02, 12]), now: 0)
+        s.control(Data([0x04, 0x03, 0x02, 13]), now: 0.5)
+        #expect(starts == 0 && s.awaitingAudio)
+        #expect(logs.contains { $0.contains("phase=ignored") && $0.contains("reason=empty_stream_superseded") })
+        s.audio(Data(repeating: 0, count: 247), now: 0.84)
+        s.extend()
+        #expect(starts == 1 && s.active)
+        #expect(writes.last == Data([0x0E, 13]))
+    }
+
 }

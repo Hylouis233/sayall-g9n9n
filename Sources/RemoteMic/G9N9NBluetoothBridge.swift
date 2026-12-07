@@ -318,10 +318,11 @@ final class G9N9NBluetoothBridge: NSObject, CBPeripheralDelegate {
 
     private func armIdleTimeout() {
         idle?.cancel()
-        guard voice.active, voice.stopDeadline == nil else { return }
+        guard voice.active || voice.awaitingAudio, voice.stopDeadline == nil else { return }
         let generation = voice.generation
         let timeout = DispatchWorkItem { [weak self] in
-            guard let self, self.voice.active, self.voice.generation == generation else { return }
+            guard let self, self.voice.active || self.voice.awaitingAudio,
+                  self.voice.generation == generation else { return }
             self.voice.cancel(reason: "audio_timeout", now: self.now)
         }
         idle = timeout
@@ -511,6 +512,9 @@ final class G9N9NBluetoothBridge: NSObject, CBPeripheralDelegate {
                     }
                     tail = item
                     DispatchQueue.main.asyncAfter(deadline: .now() + max(0, deadline - now), execute: item)
+                } else {
+                    tail?.cancel()
+                    tail = nil
                 }
             }
         case CBUUID(string: ATVVProtocol.audioUUID):

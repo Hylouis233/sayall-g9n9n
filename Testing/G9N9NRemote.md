@@ -55,6 +55,19 @@
 
 问题证据和自动化、实机验证结果见[闲置重连记录](../Bugs/2026-11-24-g9n9n-idle-reconnect.md)。
 
+## 唤醒与松键后空录抑制
+
+使用本机公开 G9N9N 构建、真实虚拟麦克风与目标输入工具。
+
+1. 遥控器闲置断连后直接按住语音键唤醒：若固件发出无音频的 `0x04 → 0x00` 空周期，日志应记录
+   `G9N9N VOICE phase=ignored reason=empty_stream`，目标输入工具不得反复弹出空录音浮窗，也不应产生
+   `PUBLIC_EVENT phase=failed reason=no_samples`。
+2. 唤醒就绪后按住说短句并松开，核对首个有效音频到达后正常触发一次语音键生命周期、首字与尾字完整，且
+   `audio_interrupted_samples=0`、`audio_pending_samples=0`、`completion=normal`。
+3. 连续说两句并在第一句松键后快速再按：确认尾音自然排空不因空抖动被拖延或误合入空会话，第二句首字正常上屏。
+
+问题证据和自动化边界见[唤醒空录记录](../Bugs/2026-12-07-g9n9n-wake-empty-recording.md)。
+
 ## 本机绑定方案与安装核对
 
 初次绑定在本地build28完成；下表记录当前用户选择，静音键后来改为退格并在build31实测。
